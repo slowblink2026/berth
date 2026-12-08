@@ -14,7 +14,18 @@ import path from "node:path";
 import { siteKey } from "./net.ts";
 
 type Stored = { username: string; password: string; updatedAt: string };
-type VaultFile = { version: 1; logins: Record<string, Stored> };
+type StoredCard = {
+  number: string; // sealed
+  cvc: string; // sealed
+  expMonth: number;
+  expYear: number;
+  name: string;
+  last4: string;
+  maxPence: number; // the most one purchase may come to, in pence; 0 means no card use at all
+  updatedAt: string;
+};
+type VaultFile = { version: 1; logins: Record<string, Stored>; card?: StoredCard };
+export type CardInfo = { last4: string; expMonth: number; expYear: number; name: string; maxPence: number; updatedAt: string };
 export type LoginInfo = { site: string; username: string; updatedAt: string };
 
 function dir(): string {
@@ -135,4 +146,84 @@ export function loginFor(pageUrl: string): { username: string; password: string 
   const row = read().logins[site];
   if (!row) return null;
   return { username: row.username, password: open(row.password) };
+}
+
+
+// ── One payment card, with a spending limit ──────────────────────────────────
+// Same rules as a password: the number and security code go in sealed and never
+// come out of any API or log. Only the last four digits, expiry, name and limit
+// can be read back. The engine types the card into a payment form, and only when
+// the person approved the task that is paying.
+
+const luhn = (digits: string) => {
+  let sum = 0;
+  for (let i = 0; i < digits.length; i += 1) {
+    let d = Number(digits[digits.length - 1 - i]);
+    if (i % 2 === 1) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+  }
+  return sum % 10 === 0;
+};
+
+export function saveCard(input: {
+  number: string;
+  expMonth: number;
+  expYear: number;
+  cvc: string;
+  name: string;
+  maxPence: number;
+}): CardInfo {
+  const number = input.number.replace(/[\s-]/g, "");
+  if (!/^\d{13,19}$/.test(number) || !luhn(number)) throw new Error("That isn't a valid card number.");
+  const cvc = input.cvc.trim();
+  if (!/^\d{3,4}$/.test(cvc)) throw new Error("The security code is 3 or 4 digits.");
+  const expMonth = Math.trunc(input.expMonth);
+  let expYear = Math.trunc(input.expYear);
+  if (expYear < 100) expYear += 2000;
+  if (!(expMonth >= 1 && expMonth <= 12) || expYear < 2000 || expYear > 2100)
+    throw new Error("That expiry date isn't valid.");
+  const now = new Date();
+  if (expYear < now.getUTCFullYear() || (expYear === now.getUTCFullYear() && expMonth < now.getUTCMonth() + 1))
+    throw new Error("That card has expired.");
+  const name = input.name.trim().slice(0, 80);
+  if (!name) throw new Error("Give the name on the card.");
+  const maxPence = Math.trunc(input.maxPence);
+  if (!(maxPence >= 0 && maxPence <= 1_000_000)) throw new Error("The limit must be between £0 and £10,000.");
+  const vault = read();
+  vault.card = {
+    number: seal(number),
+    cvc: seal(cvc),
+    expMonth,
+    expYear,
+    name,
+    last4: number.slice(-4),
+    maxPence,
+    updatedAt: new Date().toISOString(),
+  };
+  write(vault);
+  return cardInfo() as CardInfo;
+}
+
+export function cardInfo(): CardInfo | null {
+  const c = read().card;
+  if (!c) return null;
+  return { last4: c.last4, expMonth: c.expMonth, expYear: c.expYear, name: c.name, maxPence: c.maxPence, updatedAt: c.updatedAt };
+}
+
+export function removeCard(): boolean {
+  const vault = read();
+  if (!vault.card) return false;
+  delete vault.card;
+  write(vault);
+  return true;
+}
+
+/** The whole card, for the engine to type into a payment form. Nothing else calls this. */
+export function cardSecret(): { number: string; cvc: string; expMonth: number; expYear: number; name: string; maxPence: number } | null {
+  const c = read().card;
+  if (!c) return null;
+  return { number: open(c.number), cvc: open(c.cvc), expMonth: c.expMonth, expYear: c.expYear, name: c.name, maxPence: c.maxPence };
 }

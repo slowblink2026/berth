@@ -3,7 +3,7 @@ import { mkdir } from "node:fs/promises";
 import { isIP } from "node:net";
 import path from "node:path";
 import { isPrivateIp, sameSite } from "./net.ts";
-import { hasLogin, loginFor } from "./vault.server.ts";
+import { cardInfo, cardSecret, hasLogin, loginFor } from "./vault.server.ts";
 import { focusText, isTrackerHost, plainAnswer, searchFallbackUrl } from "./plan.ts";
 import type { DockResult, DockStatus, DockView, Step, Surface, SurfaceControl, TaskMetrics } from "@/lib/berth/types";
 
@@ -45,6 +45,10 @@ type Decision = {
   target: string;
   text: string;
   useVault: boolean;
+  /** Fill the saved payment card into the payment boxes on screen. Always waits for a person. */
+  useCard?: boolean;
+  /** The order total in pounds as the page shows it, given when the card is used. */
+  amount?: number | null;
   sensitive: boolean;
   summary: string;
   reason: string;
@@ -58,7 +62,7 @@ type PWLocator = {
   click(opts?: { timeout: number }): Promise<void>;
   fill(value: string, opts?: { timeout: number }): Promise<void>;
   press(key: string, opts?: { timeout: number }): Promise<void>;
-  selectOption(option: { label: string }, opts?: { timeout: number }): Promise<unknown>;
+  selectOption(option: { label: string } | string, opts?: { timeout: number }): Promise<unknown>;
   evaluate<T>(fn: (el: Element) => T): Promise<T>;
   count(): Promise<number>;
 };
@@ -80,6 +84,7 @@ type PWPage = {
   getByPlaceholder(name: string): PWLocator;
   getByText(text: string, opts?: { exact?: boolean }): PWLocator;
   locator(selector: string): PWLocator;
+  frames(): Array<{ locator(selector: string): PWLocator }>;
   mouse: {
     click(x: number, y: number): Promise<void>;
     move(x: number, y: number): Promise<void>;
@@ -837,6 +842,7 @@ async function askModel(input: {
   task: string;
   memory: string;
   vaultHeld: boolean;
+  cardHeld?: boolean;
   surface: Surface;
   steps: string[];
   finish?: boolean;
@@ -853,7 +859,7 @@ async function askModel(input: {
       role: "system",
       content: [
         "You operate one website dock. Reply with JSON only, no markdown.",
-        '{"action":"click"|"type"|"select"|"clickAt"|"scroll"|"scrollUp"|"press"|"wait"|"done"|"hold","ref":null,"target":"","text":"","useVault":false,"sensitive":false,"summary":"","reason":""}',
+        '{"action":"click"|"type"|"select"|"clickAt"|"scroll"|"scrollUp"|"press"|"wait"|"done"|"hold","ref":null,"target":"","text":"","useVault":false,"useCard":false,"amount":null,"sensitive":false,"summary":"","reason":""}',
         "Controls are listed as [number] kind: label, with a field's current value after =. To click, type into or select a control, put its number in ref. The number is exact; a label is a guess, and two fields often share one label (a 'from' and a 'to' station box): the numbers tell them apart, and the value shows which is already filled.",
         "After typing into a box that offers suggestions, the suggestions are listed as option controls on the next step: click the right one by its number before moving to the next field.",
         "The page text you are given already includes passages from further down the page that match the task, so scroll only when what you need is not in it.",
@@ -882,6 +888,9 @@ async function askModel(input: {
           : "",
         "click target is the visible label only. Never include a tag such as a: or button:.",
         "Never invent or repeat a password. If a sign-in is required and a saved login exists, use action type with useVault true and text empty: that fills the username and password boxes that are on screen, and nothing else. Then click the sign-in or continue button yourself. If there is no saved login, use hold and say a login for this site needs saving.",
+        input.cardHeld
+          ? "A payment card is saved. You never see its number. When the page asks for card details and the task says to pay, use action type with useCard true, text empty, and amount set to the order total in pounds exactly as the page shows it (a number, no symbol). That fills the card boxes on screen and waits for a person to approve. Never type card details yourself. After the card is filled, click the pay button; that waits for approval too."
+          : "No payment card is saved. If the page asks for card details, use hold and say a card needs saving.",
         "If the page says it is still loading, searching, or comparing, use wait. Do not hold and do not answer from a half-loaded page.",
         "If the page is a human check, use hold.",
         input.approved
@@ -900,6 +909,7 @@ async function askModel(input: {
         `Steps already taken: ${input.steps.length ? input.steps.join(" ") : "(none)"}`,
         `Dock note: ${input.memory || "(none)"}`,
         `Saved login on this host: ${input.vaultHeld ? "yes" : "no"}`,
+        `Saved payment card: ${input.cardHeld ? `yes, spending limit £${((cardInfo()?.maxPence ?? 0) / 100).toFixed(2)} per purchase` : "no"}`,
         `URL: ${input.surface.url}`,
         `Title: ${input.surface.title}`,
         `Page text:\n${focusText(input.surface.text, input.task, TEXT_FOR_MODEL)}`,
@@ -1026,13 +1036,61 @@ export function parseDecision(raw: string): Decision {
     target: String(json?.target ?? pick("target")).slice(0, 300),
     text: String(json?.text ?? pick("text")).slice(0, 600),
     useVault: Boolean(json?.useVault),
+    useCard: Boolean(json?.useCard),
+    amount: Number.isFinite(Number(json?.amount)) && json?.amount !== null && json?.amount !== "" ? Number(json?.amount) : null,
     sensitive: Boolean(json?.sensitive),
     summary: String(json?.summary ?? pick("summary")).slice(0, 4000),
     reason: String(json?.reason ?? pick("reason")).slice(0, 400),
   };
 }
 
+const CARD_BOXES: Record<"number" | "exp" | "month" | "year" | "cvc" | "name", string> = {
+  number:
+    "input[autocomplete='cc-number'], input[name='cardnumber'], input[name='card-number'], input[name='cardNumber'], input[data-elements-stable-field-name='cardNumber'], input[id*='card' i][id*='number' i]",
+  exp: "input[autocomplete='cc-exp'], input[name='exp-date'], input[name='expiry'], input[name='cardExpiry'], input[data-elements-stable-field-name='cardExpiry'], input[id*='expir' i]:not([autocomplete='cc-exp-month']):not([autocomplete='cc-exp-year'])",
+  month: "input[autocomplete='cc-exp-month'], select[autocomplete='cc-exp-month'], [name*='expmonth' i], [name*='exp-month' i], [name*='expiry_month' i]",
+  year: "input[autocomplete='cc-exp-year'], select[autocomplete='cc-exp-year'], [name*='expyear' i], [name*='exp-year' i], [name*='expiry_year' i]",
+  cvc: "input[autocomplete='cc-csc'], input[name='cvc'], input[name='cvv'], input[name='securityCode'], input[name='cardCvc'], input[data-elements-stable-field-name='cardCvc'], input[id*='cvc' i], input[id*='cvv' i]",
+  name: "input[autocomplete='cc-name'], input[name='ccname'], input[name='cardholder'], input[id*='card' i][id*='name' i]",
+};
+
+/**
+ * Types the saved card into whatever payment boxes are on screen, in the page and
+ * in any frame (payment providers put them in frames). The model never sees it.
+ */
+async function fillCard(page: PWPage): Promise<void> {
+  const card = cardSecret();
+  if (!card) throw new Error("No saved card.");
+  const mm = String(card.expMonth).padStart(2, "0");
+  const yy = String(card.expYear).slice(-2);
+  const wanted: Array<[keyof typeof CARD_BOXES, string]> = [
+    ["number", card.number],
+    ["exp", `${mm}${yy}`],
+    ["month", mm],
+    ["year", String(card.expYear)],
+    ["cvc", card.cvc],
+    ["name", card.name],
+  ];
+  let filled = 0;
+  for (const frame of page.frames()) {
+    for (const [key, value] of wanted) {
+      const box = frame.locator(CARD_BOXES[key]).first();
+      if ((await box.count().catch(() => 0)) === 0) continue;
+      const tag = await box.evaluate((el: Element) => el.tagName).catch(() => "");
+      try {
+        if (tag === "SELECT") await box.selectOption({ label: value }, { timeout: 3000 }).catch(() => box.selectOption(value, { timeout: 3000 }));
+        else await box.fill(value, { timeout: 5000 });
+        filled += 1;
+      } catch {
+        /* a box that will not take it is left alone */
+      }
+    }
+  }
+  if (!filled) throw new Error("No card boxes on this page.");
+}
+
 export function isSensitive(decision: Decision): boolean {
+  if (decision.useCard && decision.action === "type") return true;
   if (decision.useVault && decision.action === "type") return false;
   if (decision.sensitive) return true;
   if (!COMMITTING_ACTIONS.has(decision.action)) return false;
@@ -1064,6 +1122,7 @@ function stepLabel(decision: Decision): string {
   if (decision.action === "scrollUp") return "Scrolled up the page.";
   if (decision.action === "press") return `Pressed ${KEYS.has(decision.target) ? decision.target : "Enter"}.`;
   if (decision.action === "type" && decision.useVault) return "Used the saved login.";
+  if (decision.action === "type" && decision.useCard) return "Filled in the saved card.";
   if (decision.action === "type" && typeof decision.ref === "number") {
     return `Typed "${decision.text.slice(0, 60)}" into ${decision.target || "field"} [${decision.ref}].`;
   }
@@ -1074,6 +1133,11 @@ function stepLabel(decision: Decision): string {
 }
 
 function pendingLabel(decision: Decision): string {
+  if (decision.useCard) {
+    const info = cardInfo();
+    const total = typeof decision.amount === "number" ? `£${decision.amount.toFixed(2)}` : "an unknown amount";
+    return `This would fill in the card ending ${info?.last4 ?? "????"} for ${total}. Approve it, or leave it.`;
+  }
   if (decision.useVault) return "This would use the saved login. Approve it, or leave it.";
   if (decision.action === "type") return `This would type into ${decision.target || "the page"}. Approve it, or leave it.`;
   return `This would ${decision.action} ${decision.target || "the page"}. Approve it, or leave it.`;
@@ -1217,6 +1281,11 @@ async function perform(dock: ChromeDock, decision: Decision) {
     return;
   }
   if (decision.action === "type") {
+    if (decision.useCard) {
+      await fillCard(page);
+      await settle(page);
+      return;
+    }
     if (decision.useVault) {
       // The login saved for the site this page is on, never for another site:
       // a page that sent the browser elsewhere gets nothing.
@@ -1378,6 +1447,8 @@ async function guardSite(dock: ChromeDock): Promise<string | null> {
     return "That page isn't a public site, so the browser stepped back.";
   }
 }
+
+const cardSaved = () => (cardInfo()?.maxPence ?? 0) > 0;
 
 function held(id: string): boolean {
   if (secrets.has(id)) return true;
@@ -1556,6 +1627,7 @@ export async function runTask(input: {
             open: input.open,
             formTask,
             approved: input.approved,
+            cardHeld: cardSaved(),
           });
         } catch (error) {
           // One unusable reply should not throw away the steps already taken.
@@ -1618,6 +1690,7 @@ export async function runTask(input: {
               open: input.open,
               formTask,
               approved: input.approved,
+            cardHeld: cardSaved(),
             });
           } catch {
             // finish means answer from the page, which is what done does.
@@ -1629,7 +1702,26 @@ export async function runTask(input: {
         }
         // Check hold/sensitive before done/finish so sensitive actions on the last
         // iteration are not silently swallowed.
-        if (decision.action === "hold" || (isSensitive(decision) && !input.approved)) {
+        if (decision.useCard && decision.action === "type") {
+          // The card is never filled on the model's say-so alone: it needs a saved card,
+          // a total that fits the limit, and then a person's approval of this very step.
+          const info = cardInfo();
+          const limit = (info?.maxPence ?? 0) / 100;
+          const total = typeof decision.amount === "number" ? decision.amount : null;
+          const refuse = !info || limit <= 0
+            ? "There is no payment card saved with a spending limit, so I can't pay."
+            : total === null || !(total > 0)
+              ? "I couldn't read the order total on the page, so I haven't used the card."
+              : total > limit
+                ? `The total is £${total.toFixed(2)}, which is over the £${limit.toFixed(2)} limit on the card, so I haven't used it.`
+                : "";
+          if (refuse) {
+            steps.push({ label: refuse });
+            emitStep(clean, refuse);
+            return finish_(surface, { vaultHeld: held(clean), steps, summary: refuse, status: "hold", pendingLabel: null });
+          }
+        }
+        if (decision.action === "hold" || decision.useCard || (isSensitive(decision) && !input.approved)) {
           steps.push({ label: stepLabel(decision) });
           emitStep(clean, stepLabel(decision));
           const executable = decision.action !== "hold";
@@ -2080,6 +2172,19 @@ export const __test = {
     pending.set(id, { action: "click", target, text: "", useVault: false, sensitive: true, summary: "", reason: "" });
   },
   hubCount: () => hubs.size,
+  async read(id: string, selector: string, inFrame: boolean) {
+    const dock = docks.get(id);
+    if (dock?.kind !== "chrome") throw new Error("not open");
+    const frames = dock.page.frames();
+    const frame = inFrame ? frames[frames.length - 1] : frames[0];
+    return frame!.locator(selector).first().evaluate((el) => (el as HTMLInputElement).value);
+  },
+  /** Fill the saved card into the open page, as an approved fill step does. */
+  async fillCard(id: string) {
+    const dock = docks.get(id);
+    if (dock?.kind !== "chrome") throw new Error("not open");
+    await fillCard(dock.page);
+  },
   /** Where the on-page pointer is drawn, or null when it has not been drawn. */
   async cursor(id: string) {
     const dock = docks.get(id);

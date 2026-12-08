@@ -43,3 +43,30 @@ describe("login vault", () => {
     assert.throws(() => vault.saveLogin("", "me", "x"), /which website/);
   });
 });
+
+describe("payment card", () => {
+  const good = { number: "4242 4242 4242 4242", cvc: "123", expMonth: 12, expYear: 2099, name: "A Person", maxPence: 5000 };
+  it("rejects bad numbers, codes, dates and limits", () => {
+    assert.throws(() => vault.saveCard({ ...good, number: "4242 4242 4242 4243" }), /valid card number/);
+    assert.throws(() => vault.saveCard({ ...good, cvc: "12" }), /security code/);
+    assert.throws(() => vault.saveCard({ ...good, expYear: 2020 }), /expired/);
+    assert.throws(() => vault.saveCard({ ...good, expMonth: 13 }), /expiry/);
+    assert.throws(() => vault.saveCard({ ...good, maxPence: -1 }), /limit/);
+    assert.equal(vault.cardInfo(), null);
+  });
+  it("stores it sealed and only ever reads back the last four", () => {
+    const info = vault.saveCard(good);
+    assert.deepEqual([info.last4, info.maxPence, info.expYear], ["4242", 5000, 2099]);
+    const raw = readFileSync(path.join(dir, "berth-vault.json"), "utf8");
+    assert.ok(!raw.includes("4242424242424242") && !raw.includes('"123"'));
+    assert.ok(!JSON.stringify(vault.cardInfo()).includes("4242424242424242"));
+    assert.equal(vault.cardSecret()?.number, "4242424242424242");
+    assert.equal(vault.loginFor("https://example.co.uk"), null);
+  });
+  it("removes the card without touching logins", () => {
+    assert.equal(vault.removeCard(), true);
+    assert.equal(vault.removeCard(), false);
+    assert.equal(vault.cardInfo(), null);
+    assert.equal(vault.hasLogin("https://shop.exhalecoffee.com"), true);
+  });
+});

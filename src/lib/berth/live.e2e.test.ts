@@ -24,6 +24,7 @@ const PAGES: Record<string, string> = {
     <p id="out"></p><input id="box" autofocus>
     <script>let i=0;setInterval(()=>{document.getElementById('n').textContent=++i;},50);
     document.getElementById('box').addEventListener('keydown',e=>{if(e.key==='Enter')document.getElementById('out').textContent='submitted:'+e.target.value;});</script>`,
+  "/card": `<title>Pay</title><input name="ccname" id="n"><iframe id="f" srcdoc="<input name='cardnumber'><input name='exp-date'><input name='cvc'>"></iframe>`,
   "/pay": `<title>Checkout</title><button onclick="document.body.append(' Order placed, reference EX-1')">Pay now</button>`,
 };
 
@@ -33,6 +34,7 @@ let live: typeof import("./live.server.ts");
 const servers: { close(): void }[] = [];
 const ID = "livetest01";
 const PAY = "livetest02";
+const CARD = "livetest03";
 
 // The view is 1100x720; gestures take fractions of it.
 const at = (x: number, y: number) => ({ x: x / 1100, y: y / 720 });
@@ -50,7 +52,7 @@ before(async () => {
 });
 
 after(async () => {
-  for (const id of [ID, PAY]) await engine.closeDock(id);
+  for (const id of [ID, PAY, CARD]) await engine.closeDock(id);
   servers.forEach((s) => s.close());
   await rm(path.join(process.cwd(), ".local", "berth-profiles"), { recursive: true, force: true }).catch(() => undefined);
 });
@@ -214,5 +216,21 @@ describe("berth live view", () => {
     await pause(2500);
     sub!.stop();
     assert.ok(frames.length > before + 3, "no frames from the replacement page");
+  });
+
+  it("fills the saved card into payment boxes, including inside a frame, and never into the model", async () => {
+    const vault = await import("./vault.server.ts");
+    vault.saveCard({ number: "4242424242424242", cvc: "737", expMonth: 11, expYear: 2099, name: "A Person", maxPence: 5000 });
+    await engine.viewDock(CARD, `${base}/card`, `${base}/card`);
+    await engine.__test.fillCard(CARD);
+    const read = async (sel: string, inFrame: boolean) =>
+      engine.__test.read(CARD, sel, inFrame);
+    assert.equal(await read("#n", false), "A Person");
+    assert.equal(await read("[name=cardnumber]", true), "4242424242424242");
+    assert.equal(await read("[name=exp-date]", true), "1199");
+    assert.equal(await read("[name=cvc]", true), "737");
+    assert.ok(!JSON.stringify(await state(CARD)).includes("4242424242424242"));
+    vault.removeCard();
+    await assert.rejects(engine.__test.fillCard(CARD), /No saved card/);
   });
 });

@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as WatchRouteImport } from './routes/watch'
 import { Route as ApiActiveRouteImport } from './routes/api/active'
+import { Route as ApiCardRouteImport } from './routes/api/card'
 import { Route as ApiGestureRouteImport } from './routes/api/gesture'
 import { Route as ApiScreenshotRouteImport } from './routes/api/screenshot'
 import { Route as ApiStateRouteImport } from './routes/api/state'
@@ -33,6 +34,11 @@ const WatchRoute = WatchRouteImport.update({
 const ApiActiveRoute = ApiActiveRouteImport.update({
   id: '/api/active',
   path: '/api/active',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiCardRoute = ApiCardRouteImport.update({
+  id: '/api/card',
+  path: '/api/card',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiGestureRoute = ApiGestureRouteImport.update({
@@ -75,6 +81,7 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/watch': typeof WatchRoute
   '/api/active': typeof ApiActiveRoute
+  '/api/card': typeof ApiCardRoute
   '/api/gesture': typeof ApiGestureRoute
   '/api/screenshot': typeof ApiScreenshotRoute
   '/api/state': typeof ApiStateRoute
@@ -87,6 +94,7 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/watch': typeof WatchRoute
   '/api/active': typeof ApiActiveRoute
+  '/api/card': typeof ApiCardRoute
   '/api/gesture': typeof ApiGestureRoute
   '/api/screenshot': typeof ApiScreenshotRoute
   '/api/state': typeof ApiStateRoute
@@ -100,6 +108,7 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/watch': typeof WatchRoute
   '/api/active': typeof ApiActiveRoute
+  '/api/card': typeof ApiCardRoute
   '/api/gesture': typeof ApiGestureRoute
   '/api/screenshot': typeof ApiScreenshotRoute
   '/api/state': typeof ApiStateRoute
@@ -114,6 +123,7 @@ export interface FileRouteTypes {
     | '/'
     | '/watch'
     | '/api/active'
+    | '/api/card'
     | '/api/gesture'
     | '/api/screenshot'
     | '/api/state'
@@ -126,6 +136,7 @@ export interface FileRouteTypes {
     | '/'
     | '/watch'
     | '/api/active'
+    | '/api/card'
     | '/api/gesture'
     | '/api/screenshot'
     | '/api/state'
@@ -138,6 +149,7 @@ export interface FileRouteTypes {
     | '/'
     | '/watch'
     | '/api/active'
+    | '/api/card'
     | '/api/gesture'
     | '/api/screenshot'
     | '/api/state'
@@ -151,6 +163,7 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   WatchRoute: typeof WatchRoute
   ApiActiveRoute: typeof ApiActiveRoute
+  ApiCardRoute: typeof ApiCardRoute
   ApiGestureRoute: typeof ApiGestureRoute
   ApiScreenshotRoute: typeof ApiScreenshotRoute
   ApiStateRoute: typeof ApiStateRoute
@@ -181,6 +194,13 @@ declare module '@tanstack/react-router' {
       path: '/api/active'
       fullPath: '/api/active'
       preLoaderRoute: typeof ApiActiveRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/card': {
+      id: '/api/card'
+      path: '/api/card'
+      fullPath: '/api/card'
+      preLoaderRoute: typeof ApiCardRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/gesture': {
@@ -239,6 +259,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   WatchRoute: WatchRoute,
   ApiActiveRoute: ApiActiveRoute,
+  ApiCardRoute: ApiCardRoute,
   ApiGestureRoute: ApiGestureRoute,
   ApiScreenshotRoute: ApiScreenshotRoute,
   ApiStateRoute: ApiStateRoute,
