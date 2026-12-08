@@ -63,8 +63,15 @@ type PWLocator = {
   count(): Promise<number>;
 };
 
+type PWCdp = {
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+  on(event: string, fn: (payload: any) => void): void;
+  detach(): Promise<void>;
+};
+
 type PWPage = {
   url(): string;
+  title(): Promise<string>;
   goto(url: string, opts: { waitUntil: "domcontentloaded"; timeout: number }): Promise<unknown>;
   screenshot(opts: { type: "jpeg"; quality: number }): Promise<Buffer>;
   evaluate<T>(fn: () => T): Promise<T>;
@@ -94,6 +101,7 @@ type PWRoute = {
 };
 
 type PWContext = {
+  newCDPSession(page: PWPage): Promise<PWCdp>;
   pages(): PWPage[];
   newPage(): Promise<PWPage>;
   close(): Promise<void>;
@@ -168,7 +176,15 @@ export function getActiveDockId(): string | null {
   return globalThis.__berthActiveDockId;
 }
 
+// What a person watching needs on arrival: the steps so far, not only new ones.
+const STEP_LOG_MAX = 60;
+const stepLog = new Map<string, string[]>();
+
 function emitStep(id: string, label: string) {
+  const log = stepLog.get(id) ?? [];
+  log.push(label);
+  if (log.length > STEP_LOG_MAX) log.shift();
+  stepLog.set(id, log);
   stepBus.get(id)?.forEach((cb) => cb(label));
 }
 
@@ -1414,6 +1430,7 @@ export async function runTask(input: {
       if (!task) throw new Error("Say what you want done.");
       takeTaskSlot();
       pending.delete(clean);
+      stepLog.delete(clean);
       busy.add(clean);
       globalThis.__berthActiveDockId = clean;
       let dock = await ensure(clean, input.homeUrl, input.currentUrl);
@@ -1758,11 +1775,13 @@ export async function gesture(input: {
   id: string;
   homeUrl: string;
   currentUrl: string;
-  kind: "click" | "type" | "follow" | "approve" | "dismiss" | "refresh";
+  kind: "click" | "type" | "press" | "scroll" | "follow" | "approve" | "dismiss" | "refresh";
   x?: number;
   y?: number;
   text?: string;
   href?: string;
+  key?: string;
+  dy?: number;
 }): Promise<DockResult> {
   let clean: string;
   try {
@@ -1803,6 +1822,19 @@ export async function gesture(input: {
         await dock.page.keyboard.type(text);
         await settle(dock.page);
         steps.push({ label: "Sent keystrokes to the page." });
+      } else if (input.kind === "press") {
+        if (dock.kind !== "chrome") throw new Error("Pressing a key needs Chrome on this host.");
+        const key = String(input.key ?? "");
+        if (!KEYS.has(key)) throw new Error("That key is not allowed.");
+        await dock.page.keyboard.press(key);
+        await settle(dock.page);
+        steps.push({ label: `Pressed ${key}.` });
+      } else if (input.kind === "scroll") {
+        if (dock.kind !== "chrome") throw new Error("Scrolling the view needs Chrome on this host.");
+        const dy = Math.max(-1600, Math.min(1600, Math.round(Number(input.dy ?? 0)) || 0));
+        await dock.page.mouse.wheel(0, dy);
+        await settle(dock.page, 800, 1);
+        steps.push({ label: dy < 0 ? "Scrolled up the view." : "Scrolled down the view." });
       } else if (input.kind === "follow") {
         const href = String(input.href ?? "");
         const next = await assertPublicUrl(href);
@@ -1818,6 +1850,9 @@ export async function gesture(input: {
         }
         steps.push({ label: "Opened the link." });
       }
+      // Show a person watching that someone, not the model, did this.
+      if (input.kind !== "refresh") for (const step of steps) emitStep(clean, `You: ${step.label}`);
+      if (input.kind === "dismiss") emitStep(clean, "You: Dismissed the paused action.");
       const surface = await capture(dock);
       const status: DockStatus = surface.challenge ? "challenge" : "ready";
       return viewFrom(surface, {
@@ -1833,8 +1868,165 @@ export async function gesture(input: {
   });
 }
 
+// ── Live view ─────────────────────────────────────────────────────────────
+
+/** The dock a person most likely means: the one working now, else the last one used. */
+export function lastDockId(): string | null {
+  const active = getActiveDockId();
+  if (active && docks.get(active)?.kind === "chrome") return active;
+  let best: Dock | null = null;
+  for (const dock of docks.values()) {
+    if (dock.kind === "chrome" && (!best || dock.touched > best.touched)) best = dock;
+  }
+  return best?.id ?? null;
+}
+
+export type DockState = {
+  id: string;
+  open: boolean;
+  running: boolean;
+  homeUrl: string;
+  url: string;
+  title: string;
+  /** What is waiting for approval, in words, or null. */
+  pending: string | null;
+  steps: string[];
+};
+
+export async function dockState(id: string): Promise<DockState> {
+  const clean = cleanId(id);
+  const dock = docks.get(clean);
+  const decision = pending.get(clean);
+  let url = "";
+  let title = "";
+  if (dock?.kind === "chrome") {
+    try {
+      url = dock.page.url();
+      title = await dock.page.title();
+    } catch {
+      // A page that is closing has no title; the rest is still true.
+    }
+  }
+  return {
+    id: clean,
+    open: dock?.kind === "chrome",
+    running: busy.has(clean),
+    homeUrl: dock?.homeUrl ?? "",
+    url,
+    title: title.slice(0, 200),
+    pending: decision ? pendingLabel(decision) : null,
+    steps: stepLog.get(clean) ?? [],
+  };
+}
+
+const FRAME_GAP_MS = 80; // about 12 frames a second at most
+type FrameSub = (jpeg: Buffer) => void;
+type Hub = {
+  subs: Set<FrameSub>;
+  last: Buffer | null;
+  lastAt: number;
+  page: PWPage | null;
+  cdp: PWCdp | null;
+  attaching: boolean;
+  watchdog: ReturnType<typeof setInterval> | null;
+};
+const hubs = new Map<string, Hub>();
+
+function publish(hub: Hub, jpeg: Buffer) {
+  hub.last = jpeg;
+  for (const sub of hub.subs) {
+    try {
+      sub(jpeg);
+    } catch {
+      // One viewer's failure must not stop the others.
+    }
+  }
+}
+
+async function detach(hub: Hub) {
+  const cdp = hub.cdp;
+  hub.cdp = null;
+  hub.page = null;
+  if (!cdp) return;
+  await cdp.send("Page.stopScreencast").catch(() => undefined);
+  await cdp.detach().catch(() => undefined);
+}
+
+/** Start (or move to the dock's current page) Chrome's screencast for this hub. */
+async function attach(id: string, hub: Hub) {
+  const dock = docks.get(id);
+  if (dock?.kind !== "chrome" || dock.page.isClosed()) return;
+  if (hub.attaching || (hub.page === dock.page && hub.cdp)) return;
+  hub.attaching = true;
+  try {
+    await detach(hub);
+    const cdp = await dock.context.newCDPSession(dock.page);
+    hub.page = dock.page;
+    hub.cdp = cdp;
+    cdp.on("Page.screencastFrame", (frame: { data: string; sessionId: number }) => {
+      // Always acknowledge, or Chrome stops sending; only pass on at a sane rate.
+      cdp.send("Page.screencastFrameAck", { sessionId: frame.sessionId }).catch(() => undefined);
+      const now = Date.now();
+      if (now - hub.lastAt < FRAME_GAP_MS) return;
+      hub.lastAt = now;
+      publish(hub, Buffer.from(frame.data, "base64"));
+    });
+    await cdp.send("Page.startScreencast", {
+      format: "jpeg",
+      quality: 55,
+      maxWidth: VIEW_W,
+      maxHeight: VIEW_H,
+      everyNthFrame: 1,
+    });
+    // A page that is not repainting sends nothing; show it as it is now.
+    const first = await dock.page.screenshot({ type: "jpeg", quality: 55 }).catch(() => null);
+    if (first) publish(hub, first);
+  } finally {
+    hub.attaching = false;
+  }
+}
+
+/**
+ * Frames of a dock's page as JPEGs while anyone is listening. One screencast is
+ * shared by every viewer and stops when the last one leaves. Null when the dock
+ * has no Chrome page to show.
+ */
+export async function subscribeFrames(
+  id: string,
+  cb: FrameSub,
+): Promise<{ stop(): void; last: Buffer | null } | null> {
+  const clean = cleanId(id);
+  if (docks.get(clean)?.kind !== "chrome") return null;
+  let hub = hubs.get(clean);
+  if (!hub) {
+    hub = { subs: new Set(), last: null, lastAt: 0, page: null, cdp: null, attaching: false, watchdog: null };
+    hubs.set(clean, hub);
+  }
+  const mine = hub;
+  mine.subs.add(cb);
+  // The dock's page can be replaced (a dead tab is recovered); follow it.
+  if (!mine.watchdog) mine.watchdog = setInterval(() => void attach(clean, mine).catch(() => undefined), 1000);
+  await attach(clean, mine).catch(() => undefined);
+  return {
+    last: mine.last,
+    stop() {
+      mine.subs.delete(cb);
+      if (mine.subs.size) return;
+      if (mine.watchdog) clearInterval(mine.watchdog);
+      mine.watchdog = null;
+      if (hubs.get(clean) === mine) hubs.delete(clean);
+      void detach(mine);
+    },
+  };
+}
+
 /** Test hooks. Not used by the app. */
 export const __test = {
+  /** Put an action into the waiting-for-approval slot, as a held task would. */
+  hold(id: string, target: string) {
+    pending.set(id, { action: "click", target, text: "", useVault: false, sensitive: true, summary: "", reason: "" });
+  },
+  hubCount: () => hubs.size,
   async crash(id: string) {
     const dock = docks.get(id);
     if (dock?.kind === "chrome") await dock.page.close().catch(() => undefined);
