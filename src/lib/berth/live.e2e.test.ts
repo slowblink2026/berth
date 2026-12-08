@@ -152,6 +152,8 @@ describe("berth live view", () => {
     assert.equal(r.status, 200);
     let page = await engine.viewDock(ID, `${base}/live`, `${base}/live`);
     assert.ok(page.ok && /clicked/.test(page.surface.text));
+    // The pointer is drawn where the click landed, so a viewer can see it.
+    assert.deepEqual(await engine.__test.cursor(ID), { x: 220, y: 235 });
 
     assert.equal((await post({ kind: "click", ...at(250, 338) })).status, 200);
     assert.equal((await post({ kind: "type", text: "hello world" })).status, 200);

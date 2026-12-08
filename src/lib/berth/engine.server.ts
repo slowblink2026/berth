@@ -106,6 +106,7 @@ type PWContext = {
   newPage(): Promise<PWPage>;
   close(): Promise<void>;
   route(pattern: string, fn: (route: PWRoute) => void): Promise<void>;
+  addInitScript(script: string): Promise<void>;
 };
 
 type ChromiumApi = {
@@ -402,7 +403,57 @@ function visionOn(): boolean {
 }
 const HEAVY = new Set(visionOn() ? ["media"] : ["image", "media", "font"]);
 
+
+/**
+ * A headless browser has no mouse pointer on screen, so a person watching cannot
+ * see where it points or what it just clicked. This draws one inside the page, at
+ * wherever the mouse last was, with a ring where a click lands. It sits in a shadow
+ * root, ignores the mouse, and is on every page the browser loads.
+ * BERTH_CURSOR=0 turns it off.
+ */
+const CURSOR_SCRIPT = `(() => {
+  if (window.top !== window || window.__berthCursor) return;
+  window.__berthCursor = true;
+  let host, arrow, ring, shown = false;
+  const mount = () => {
+    if (host && host.isConnected) return true;
+    const root = document.documentElement;
+    if (!root) return false;
+    host = document.createElement("div");
+    host.id = "__berth_cursor";
+    host.setAttribute("style", "all:initial;position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;");
+    const shadow = host.attachShadow({ mode: "closed" });
+    shadow.innerHTML = '<style>' +
+      '.a{position:absolute;left:0;top:0;width:22px;height:22px;display:none;filter:drop-shadow(0 1px 2px rgba(0,0,0,.5))}' +
+      '.r{position:absolute;left:0;top:0;width:34px;height:34px;margin:-17px 0 0 -17px;border:3px solid #ff3b6b;border-radius:50%;opacity:0;pointer-events:none}' +
+      '.r.go{animation:p .45s ease-out}@keyframes p{0%{opacity:.95;transform:scale(.3)}100%{opacity:0;transform:scale(1.5)}}' +
+      '</style><svg class="a" viewBox="0 0 22 22"><path d="M3 2l15 8-6.5 1.8L8.8 18z" fill="#fff" stroke="#111" stroke-width="1.6" stroke-linejoin="round"/></svg><div class="r"></div>';
+    arrow = shadow.querySelector(".a");
+    ring = shadow.querySelector(".r");
+    root.appendChild(host);
+    return true;
+  };
+  const place = (x, y) => {
+    if (!mount()) return;
+    if (!shown) { arrow.style.display = "block"; shown = true; }
+    arrow.style.transform = "translate(" + x + "px," + y + "px)";
+    host.dataset.x = String(Math.round(x));
+    host.dataset.y = String(Math.round(y));
+    return [x, y];
+  };
+  window.addEventListener("mousemove", (e) => place(e.clientX, e.clientY), true);
+  window.addEventListener("mousedown", (e) => {
+    if (!place(e.clientX, e.clientY)) return;
+    ring.style.left = e.clientX + "px";
+    ring.style.top = e.clientY + "px";
+    ring.classList.remove("go");
+    void ring.getBoundingClientRect();
+    ring.classList.add("go");
+  }, true);
+})();`;
+
 async function prepareContext(ctx: PWContext): Promise<PWContext> {
+  if (process.env.BERTH_CURSOR !== "0") await ctx.addInitScript(CURSOR_SCRIPT).catch(() => undefined);
   if (LITE) {
     await ctx
       .route("**/*", (route) => {
@@ -2027,6 +2078,14 @@ export const __test = {
     pending.set(id, { action: "click", target, text: "", useVault: false, sensitive: true, summary: "", reason: "" });
   },
   hubCount: () => hubs.size,
+  /** Where the on-page pointer is drawn, or null when it has not been drawn. */
+  async cursor(id: string) {
+    const dock = docks.get(id);
+    if (dock?.kind !== "chrome") return null;
+    return (await (dock.page as unknown as { evaluate(fn: string): Promise<unknown> }).evaluate(
+      `(() => { const h = document.getElementById('__berth_cursor'); return h ? { x: Number(h.dataset.x), y: Number(h.dataset.y) } : null; })()`,
+    )) as { x: number; y: number } | null;
+  },
   async crash(id: string) {
     const dock = docks.get(id);
     if (dock?.kind === "chrome") await dock.page.close().catch(() => undefined);
