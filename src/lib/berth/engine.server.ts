@@ -1339,7 +1339,7 @@ async function perform(dock: ChromeDock, decision: Decision) {
 // people — needs more steps than reading one page, and it is the kind of task that
 // lands on a marketing page instead of results.
 const FORM_TASK_RE =
-  /\b(flight|flights|fly|airline|one[- ]way|return|train|trains|rail|coach|ferry|ticket|tickets|fare|fares|timetable|departures?|arrivals?|hotel|hostel|room|rooms|car hire|car rental|book|booking|from\s+\S+\s+to\s+\S+)\b/i;
+  /\b(flight|flights|fly|airline|one[- ]way|return|train|trains|rail|coach|ferry|ticket|tickets|fare|fares|timetable|departures?|arrivals?|hotel|hostel|room|rooms|car hire|car rental|book|booking|quote|quotes|insurance|checkout|sign[- ]?up|register|apply|application|subscribe|reorder|renew|from\s+\S+\s+to\s+\S+)\b/i;
 
 // The model has no clock, so "tomorrow" and "next Friday" were guesses — a live
 // train run searched today's date for a task that asked for tomorrow.
@@ -1528,7 +1528,9 @@ export async function runTask(input: {
       let misses = 0;
       let waits = 0;
       let repeats = 0;
-      const formTask = needsForm(task);
+      // An action the owner approved is a multi-step flow by definition (log in, fill in,
+      // submit), and it stopped half way once because 12 steps were not enough.
+      const formTask = needsForm(task) || input.approved === true;
       const budget = formTask ? MAX_FORM_MODEL_CALLS : MAX_MODEL_CALLS;
       const missBudget = formTask ? MAX_FORM_MISSES : MAX_MISSES;
       for (let i = 0; i < budget; i += 1) {
